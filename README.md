@@ -15,59 +15,36 @@
 
 返信までの時間の大半は、Museの起動時間です。起動にかかる時間は未確認です。
 
-## 1. Discord Botを作る
+## 始め方
 
-1. [Developer Portal](https://discord.com/developers/applications) でアプリを作り、**Bot** のページでトークンを発行します。この用途専用のBotにしてください。
-2. 同じページの **Message Content Intent** は、オンにすることをおすすめします。オフだと、メンションのない発言の本文が空になり、Museが会話の流れを読めません。`TRIGGER=all` には必須です。
-3. **OAuth2** の URL Generator で `bot` を選び、次の権限だけを付けて招待します。
-   - View Channels
-   - Send Messages
-   - Read Message History
-4. サーバー側で、Botに見せるチャンネルを必要なものだけに絞ります。
-5. Discordの設定で開発者モードをオンにし、ユーザーとチャンネルを右クリックしてIDをコピーします。
+1人につき1つ、自分のDiscord Botを作り、自分のMuseで動かします。Museに次の文を送ると、残りは順番に案内されます。
 
-## 2. Museのスキルとして置く
+> https://github.com/Kossy3/muse-discord-hook を `~/workspace/skills/muse-discord-hook` にcloneして、SKILL.mdの「初めて設定する」に従って、私のDiscordにつないでください。
 
-リポジトリ全体が1つのスキルです。`SKILL.md` には、設定、状態の確認、停止の手順をMuse向けに書いてあります。スキルを置いただけでは動かず、手順3のフックの登録が必要です。
+自分でする作業は4つです。
 
-Python 3.12以降だけで動き、追加のパッケージは不要です。
+1. [Developer Portal](https://discord.com/developers/applications) でBotを作り、トークンをコピーします。
+2. Museが開く専用の入力画面に、`Bot ` に続けてトークンを入れます。**チャットには貼らないでください。**
+3. Museが出す招待リンクを開き、Botをサーバーに入れます。
+4. 使うチャンネルと、話してよい相手を選びます。
 
-```bash
-mkdir -p ~/workspace/skills
-git clone https://github.com/Kossy3/muse-discord-hook.git ~/workspace/skills/muse-discord-hook
-mkdir -p -m 700 ~/.config/muse-discord
-install -m 600 ~/workspace/skills/muse-discord-hook/config.env.example ~/.config/muse-discord/config.env
-```
+ユーザーIDやチャンネルIDを調べたり、VMのファイルを編集したりする必要はありません。トークンが漏れたと思ったら、Developer Portalで再発行すれば古いトークンは無効になります。
 
-`~/.config/muse-discord/config.env` を編集して、トークンとIDを入れます。
+Botに必要な権限は、View Channels、Send Messages、Read Message Historyの3つです。招待リンクはこの3つだけを求めます。Python 3.10以降だけで動き、追加のパッケージは不要です。
 
-トークンは、できるだけ自分でファイルに書き込んでください。Museとのチャットに貼ると、会話の履歴に残ります。漏れたと思ったら、Developer Portalで再発行すれば古いトークンは無効になります。
+### トークンの保管
 
-設定を確認します。`--send` を付けると、許可したチャンネルすべてにテスト投稿をします。
-
-```bash
-cd ~/workspace/skills/muse-discord-hook
-python3 bin/muse_discord.py check
-python3 bin/muse_discord.py check --send
-```
-
-`discord.com` への接続許可を求められたら、許可してください。
-
-## 3. フックを登録する
-
-Museに次のように頼みます。
-
-> `~/workspace/skills/muse-discord-hook/bin/poll.sh` を `hooks.add` で登録してください。確認間隔は5秒、スクリプトの制限時間は600秒、プロンプトは `~/workspace/skills/muse-discord-hook/references/hook-prompt.md` の全文をそのまま使ってください。有効にする前に `hooks.dry_run` を実行し、結果をそのまま見せてください。
-
-`dry run ok, 1 channel(s) readable` のように出れば、フックからトークンの読み取りとDiscordへの接続ができています。有効にすると、最初の確認より後の投稿から反応します。
+トークンはMuseの安全な保管場所に入り、このスクリプトは代わりの値だけを使います。フックからこの仕組みを使えるかは、まだ確認できていません。使えなければ、トークンをファイルで渡す方法に切り替えます。その場合、トークンはMuseのVM内に保存されます。
 
 ## 設定
 
+Museに頼めば変更できます。値は `~/.config/muse-discord/config.env` に保存されます。
+
 | 名前 | 初期値 | 内容 |
 |---|---|---|
-| `DISCORD_TOKEN` | なし | Botのトークン |
-| `ALLOWED_USER_IDS` | なし | 反応する相手のID（カンマ区切り） |
+| `ALLOWED_USER_IDS` | Botの作成者 | 反応する相手のID（カンマ区切り） |
 | `ALLOWED_CHANNEL_IDS` | なし | 使うチャンネルのID（カンマ区切り） |
+| `DISCORD_TOKEN` | 空 | 安全な保管場所を使えないときだけ入ります |
 | `TRIGGER` | `mention` | `all` にすると、許可した人の全投稿に反応します |
 | `CONTEXT_MESSAGES` | `15` | Museに見せる直前の投稿数（0〜50） |
 | `POLL_INTERVAL_SECONDS` | `3` | Discordを確認する間隔（2〜60） |

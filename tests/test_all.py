@@ -24,7 +24,9 @@ class Fake(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.channels = {CH: [], CH2: []}
-        self.posts, self.fail, self.last_id = [], [], 0
+        self.posts, self.fail, self.last_id, self.auth = [], [], 0, []
+        self.app = {"id": "900", "name": "muse", "flags": 0, "team": None,
+                    "owner": {"id": ALICE, "username": "alice"}}
 
     def new_id(self, age=0):
         base = int((time.time() - age) * 1000 - muse_discord.DISCORD_EPOCH_MS) << 22
@@ -55,7 +57,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         size = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(size)) if size else None
-        if self.headers["Authorization"] != f"Bot {TOKEN}":
+        self.server.auth.append(self.headers["Authorization"])
+        if self.headers["Authorization"] not in (f"Bot {TOKEN}", "hsurr:stand-in"):
             return self.answer(401, {"code": 0})
         for rule in self.server.fail:
             if rule["match"] in f"{self.command} {url.path}" and rule["times"] > 0:
@@ -66,6 +69,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.answer(rule["code"], rule["body"])
         if url.path == "/users/@me":
             return self.answer(200, {"id": BOT, "username": "muse"})
+        if url.path == "/applications/@me":
+            self.server.app.update(body or {})
+            return self.answer(200, self.server.app)
+        if url.path == "/users/@me/guilds":
+            return self.answer(200, [{"id": "7", "name": "身内"}])
+        if url.path == "/guilds/7/channels":
+            return self.answer(200, [{"id": CH2, "name": "b", "type": 0, "position": 2},
+                                     {"id": CH, "name": "a", "type": 0, "position": 1},
+                                     {"id": "458", "name": "voice", "type": 2, "position": 0}])
         channel = url.path.split("/")[2]
         if url.path.endswith("/typing"):
             return self.answer(200, {})
@@ -87,7 +99,7 @@ class Handler(BaseHTTPRequestHandler):
             found = found[-limit:]
         self.answer(200, found[::-1])
 
-    do_GET = do_POST = handle_any
+    do_GET = do_POST = do_PATCH = handle_any
 
 
 class Case(unittest.TestCase):
@@ -316,11 +328,77 @@ class Case(unittest.TestCase):
         self.assertEqual(self.hook()[0], "wake")
         self.assertLess(time.monotonic() - started, 8)
 
+    def use_secure_storage(self, body='request.add_header("Authorization", "hsurr:stand-in")'):
+        helper = self.dir / "dynamic_credentials.py"
+        helper.write_text(
+            "def add_surrogate_to_request(request, name, *, allowed_hosts):\n"
+            '    assert name == "custom.discord-bot" and allowed_hosts == ["127.0.0.1"]\n'
+            f"    {body}\n")
+        self.env["MUSE_CREDENTIAL_HELPER"] = str(helper)
+
+    def test_setup_without_editing_files(self):
+        (self.dir / "config.env").unlink()
+        self.use_secure_storage()
+        found = self.cli("discover")
+        self.assertEqual(found["owner"], {"id": ALICE, "name": "alice"})
+        self.assertEqual([c["id"] for c in found["servers"][0]["text_channels"]], [CH, CH2])
+        self.assertIn("client_id=900&scope=bot&permissions=68608", found["invite_link"])
+        self.assertFalse(found["message_content_intent"])
+        self.assertEqual(self.hook()[2]["kind"], "alert")  # not configured yet
+        self.cli("configure", "--channel", CH, "--message-content")
+        self.assertTrue(self.cli("discover")["message_content_intent"])
+        self.api.say("x", author="222", mention=False)
+        self.assertEqual([(p["id"], p["allowed"]) for p in self.cli("people")], [("222", False)])
+        self.cli("configure", "--user", "222")
+        config = (self.dir / "config.env").read_text()
+        self.assertIn(f"ALLOWED_USER_IDS={ALICE},222", config)
+        self.assertIn(f"ALLOWED_CHANNEL_IDS={CH}\n", config)
+        self.assertIn("dry run ok", self.hook(HATCH_HOOK_DRY_RUN="1")[1])
+        self.env["POLL_BLOCK_SECONDS"] = "0"
+        self.hook()
+        wanted = self.api.say("x", author="222")
+        self.assertEqual(self.hook()[0], "wake")
+        self.assertEqual(self.cli("reply", wanted, text="y")["status"], "sent")
+        self.assertEqual(set(self.api.auth), {"hsurr:stand-in"})
+
+    def test_secure_storage_errors_do_not_leak(self):
+        self.configure(DISCORD_TOKEN="")
+        for body, words in (('raise RuntimeError("hsurr:SECRET")', "gave no credential"),
+                            ('raise ConnectionRefusedError("hsurr:SECRET")', "cannot reach"),
+                            ('request.add_header("Authorization", "SECRET")', "word Bot")):
+            self.use_secure_storage(body)
+            _, reason, _ = self.hook(HATCH_HOOK_DRY_RUN="1")
+            self.assertIn(words, reason)
+            self.assertNotIn("SECRET", reason)
+
+    def test_team_owned_bot(self):
+        self.api.app["team"] = {"owner_user_id": "333", "members": [
+            {"user": {"id": "444", "username": "x"}}, {"user": {"id": "333", "username": "boss"}}]}
+        self.assertEqual(self.cli("discover")["owner"], {"id": "333", "name": "boss"})
+
+    def test_import_token(self):
+        token = "A" * 24 + "." + "b" * 6 + "." + "c" * 38
+        source = self.dir / "token.txt"
+        source.write_text("Bot " + token + "\r\n")
+        run = self.run_cli("import-token", str(source))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn(token, run.stdout)
+        self.assertFalse(source.exists())
+        config = self.dir / "config.env"
+        self.assertIn(f"DISCORD_TOKEN={token}\n", config.read_text())
+        self.assertIn(f"ALLOWED_USER_IDS={ALICE}\n", config.read_text())
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        source.write_text("これは違う")
+        self.assertNotEqual(self.run_cli("import-token", str(source)).returncode, 0)
+        self.assertTrue(source.exists())
+
     def test_readable_config_and_token_in_reply_are_refused(self):
         self.hook()
         wanted = self.api.say("x")
         self.hook()
         self.assertNotEqual(self.run_cli("reply", wanted, text=f"これ {TOKEN}").returncode, 0)
+        shaped = "A" * 24 + "." + "b" * 6 + "." + "c" * 38
+        self.assertNotEqual(self.run_cli("reply", wanted, text=shaped).returncode, 0)
         self.assertEqual(self.api.posts, [])
         (self.dir / "config.env").chmod(0o644)
         self.assertIn("chmod 600", self.run_cli("check").stderr)
