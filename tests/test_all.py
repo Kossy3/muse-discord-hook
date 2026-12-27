@@ -25,6 +25,7 @@ class Fake(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.channels = {CH: [], CH2: []}
         self.posts, self.fail, self.last_id, self.auth = [], [], 0, []
+        self.stand_in = "hsurr:stand-in"
         self.app = {"id": "900", "name": "muse", "flags": 0, "team": None,
                     "owner": {"id": ALICE, "username": "alice"}}
 
@@ -58,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(size)) if size else None
         self.server.auth.append(self.headers["Authorization"])
-        if self.headers["Authorization"] not in (f"Bot {TOKEN}", "hsurr:stand-in"):
+        if self.headers["Authorization"] not in (f"Bot {TOKEN}", self.server.stand_in):
             return self.answer(401, {"code": 0})
         for rule in self.server.fail:
             if rule["match"] in f"{self.command} {url.path}" and rule["times"] > 0:
@@ -370,6 +371,19 @@ class Case(unittest.TestCase):
             _, reason, _ = self.hook(HATCH_HOOK_DRY_RUN="1")
             self.assertIn(words, reason)
             self.assertNotIn("SECRET", reason)
+
+    def test_word_bot_is_added_when_the_owner_left_it_out(self):
+        self.configure(DISCORD_TOKEN="")
+        self.use_secure_storage()
+        self.api.stand_in = "Bot hsurr:stand-in"  # stored without the word Bot
+        self.assertIn("refused", self.hook(HATCH_HOOK_DRY_RUN="1")[1])
+        self.cli("discover")
+        self.assertIn("dry run ok", self.hook(HATCH_HOOK_DRY_RUN="1")[1])
+        self.api.stand_in = "hsurr:stand-in"  # stored again, now with it
+        self.cli("discover")
+        self.assertIn("dry run ok", self.hook(HATCH_HOOK_DRY_RUN="1")[1])
+        self.api.stand_in = "neither"
+        self.assertIn("refused", self.run_cli("discover").stderr)
 
     def test_team_owned_bot(self):
         self.api.app["team"] = {"owner_user_id": "333", "members": [

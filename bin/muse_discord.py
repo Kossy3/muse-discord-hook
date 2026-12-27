@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 API = "https://discord.com/api/v10"
 DISCORD_EPOCH_MS = 1420070400000
 MAX_UNITS = 2000          # Discord's limit for one message
@@ -54,6 +54,10 @@ GIVE_UP_TEXT = "うまく返信できませんでした。お手数ですが、�
 
 class ConfigError(Exception):
     """Needs a person to fix it: settings, token or Discord permissions."""
+
+
+class RefusedToken(ConfigError):
+    """Discord answered 401."""
 
 
 class TemporaryError(Exception):
@@ -127,6 +131,8 @@ class Config:
         self.token = get("DISCORD_TOKEN")
         if self.token and not re.fullmatch(r"[\x21-\x7e]+", self.token):
             raise ConfigError("DISCORD_TOKEN contains invalid characters")
+        # Set by discover when the token was stored without the word Bot in front.
+        self.add_bot = get("ADD_BOT_PREFIX") == "1"
         self.users = ids("ALLOWED_USER_IDS")
         self.channels = ids("ALLOWED_CHANNEL_IDS")
         self.trigger = get("TRIGGER", "mention")
@@ -160,6 +166,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 class Discord:
     def __init__(self, cfg):
         self.token = cfg.token
+        self.add_bot = cfg.add_bot
         self.helper = None if cfg.token else load_credential_helper()
         # Only the tests set this. Plain http is accepted for loopback only.
         self.base = os.environ.get("MUSE_DISCORD_TEST_API") or API
@@ -186,6 +193,8 @@ class Discord:
         except Exception as error:  # the helper's own error types; its text may hold a value
             raise ConfigError(f"Muse's secure storage gave no credential for {CREDENTIAL} "
                               f"({type(error).__name__})") from None
+        if self.add_bot:
+            request.add_header("Authorization", "Bot " + request.get_header("Authorization", ""))
 
     def call(self, method, path, body=None, query=None, patience=10):
         """One API call. `patience` is the total seconds to wait on rate limits."""
@@ -231,9 +240,10 @@ class Discord:
                 hint = ""
                 if error.code == 401:
                     hint = ("; the token was refused" if self.token else
-                            "; the token was refused. In the secure prompt it must be entered "
-                            "as the word Bot, a space, then the token")
-                raise ConfigError(
+                            "; the token was refused. Run the discover command; if that fails "
+                            "too, enter it again in the secure prompt as the word Bot, a "
+                            "space, then the token")
+                raise (RefusedToken if error.code == 401 else ConfigError)(
                     f"HTTP {error.code} ({source}) on {method} {path}{hint}") from None
             except (OSError, ValueError) as error:
                 # str(error) can hold a proxy URL with credentials: name the type only.
@@ -621,7 +631,16 @@ def owner_of(application):
 
 def cmd_discover(_args):
     api = Discord(Config(setup=True))
-    application = api.call("GET", "/applications/@me")
+    try:
+        application = api.call("GET", "/applications/@me")
+    except RefusedToken:
+        if api.token:
+            raise
+        # Discord wants "Bot TOKEN". The owner may have stored it with or without
+        # the word Bot, which cannot be seen from here, so try the other form.
+        api.add_bot = not api.add_bot
+        application = api.call("GET", "/applications/@me")
+        save_settings({"ADD_BOT_PREFIX": "1" if api.add_bot else "0"})
     servers = []
     for guild in api.call("GET", "/users/@me/guilds"):
         channels = api.call("GET", f"/guilds/{guild['id']}/channels")
