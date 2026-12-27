@@ -17,9 +17,9 @@
 
 ## 始め方
 
-1人につき1つ、自分のDiscord Botを作り、自分のMuseで動かします。Museに次の文を送ると、残りは順番に案内されます。
+1人につき1つ、自分のDiscord Botを作り、自分のMuseで動かします。スキルのzip（`muse-discord-hook.zip`）をMuseのチャットに添付すると、残りはMuseが順番に案内します。
 
-> https://github.com/Kossy3/muse-discord-hook を `~/workspace/skills/muse-discord-hook` にcloneして、SKILL.mdの「初めて設定する」に従って、私のDiscordにつないでください。
+添付だけで始まらないときは、「設定して」と送ってください。
 
 自分でする作業は4つです。
 
@@ -70,4 +70,10 @@ Museに頼めば変更できます。値は `~/.config/muse-discord/config.env` 
 
 ```bash
 python3 -m unittest discover -s tests
+```
+
+## 配布用のzipを作る
+
+```bash
+git archive --format=zip --prefix=muse-discord-hook/ -o muse-discord-hook.zip HEAD
 ```

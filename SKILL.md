@@ -1,6 +1,6 @@
 ---
 name: muse-discord-hook
-description: DiscordのBotとして会話する機能の設定、動作確認、状態の確認、設定変更、停止に使う。「Discordにつないで」「Discordで反応しない」「Discordの反応を止めて」などと頼まれたときに読む。
+description: DiscordのBotとして会話する機能の設定、動作確認、状態の確認、設定変更、停止に使う。このスキルのzipやフォルダを受け取ったとき、「Discordにつないで」「Discordで反応しない」「Discordの反応を止めて」などと頼まれたときに読む。
 ---
 
 # Discordで会話する
@@ -9,13 +9,21 @@ description: DiscordのBotとして会話する機能の設定、動作確認、
 
 コマンドはすべて `~/workspace/skills/muse-discord-hook` で実行します。
 
+このスキルを渡されただけで、ほかに指示がなければ、「初めて設定する」を最初から始めます。
+
 ## 初めて設定する
 
 持ち主に頼むのは、Botの作成、トークンの入力、サーバーへの招待、使うチャンネルの選択だけです。1つずつ案内し、終わるのを待ってから次へ進みます。IDやファイルの編集は頼みません。
 
 ### 1. 置く
 
-このフォルダが `~/workspace/skills/muse-discord-hook` になければ、そこへcloneします。
+受け取ったzipを展開し、中の `muse-discord-hook` フォルダを `~/workspace/skills/muse-discord-hook` に置きます。受け取ったものをそのまま使い、GitHubから取り直しません。
+
+すでに同じ名前のフォルダがあれば、新しい版への更新です。フォルダを入れ替えてください。設定は `~/.config/muse-discord` にあるので消えません。設定が済んでいれば、`check` と `hooks.dry_run` で動作を確かめて終わります。
+
+```bash
+chmod +x ~/workspace/skills/muse-discord-hook/bin/poll.sh
+```
 
 ### 2. Botを作ってもらう
 
