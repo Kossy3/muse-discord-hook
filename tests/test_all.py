@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "bin"))
 import muse_discord  # noqa: E402
 
 TOKEN, BOT, ALICE, MALLORY, CH, CH2 = "test-token", "900", "111", "666", "456", "457"
@@ -118,7 +118,7 @@ class Case(unittest.TestCase):
         path.chmod(0o600)
 
     def hook(self, **env):
-        run = subprocess.run([str(ROOT / "hook/poll.sh")], env={**self.env, **env},
+        run = subprocess.run([str(ROOT / "bin/poll.sh")], env={**self.env, **env},
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(run.returncode, 0, run.stderr)
         lines = run.stdout.splitlines()
@@ -127,7 +127,7 @@ class Case(unittest.TestCase):
         return kind, reason, json.loads(payload)
 
     def run_cli(self, *args, text=None):
-        return subprocess.run([sys.executable, str(ROOT / "muse_discord.py"), *args], env=self.env,
+        return subprocess.run([sys.executable, str(ROOT / "bin/muse_discord.py"), *args], env=self.env,
                               input=text, capture_output=True, text=True, timeout=30)
 
     def cli(self, *args, text=None):

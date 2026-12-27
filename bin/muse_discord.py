@@ -6,7 +6,7 @@ Message text is never executed, and never written to the state file or to the
 hook's output.
 
   check [--send]        verify the config, the token and channel access
-  poll [--dry-run]      used by hook/poll.sh; prints "kind<TAB>reason<TAB>json"
+  poll [--dry-run]      used by bin/poll.sh; prints "kind<TAB>reason<TAB>json"
   next [--wait SEC]     used by the worker; prints the oldest unanswered message
   reply ID [--file F]   used by the worker; reads the reply from F or stdin
   skip ID               used by the worker; marks a message handled, no reply
