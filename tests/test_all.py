@@ -299,10 +299,10 @@ class Case(unittest.TestCase):
         self.cli("configure", "--share-memory", "off")
         self.assertIs(self.cli("next")["share_memory"], False)
 
-    def ask(self, text="x", channel=CH):
+    def ask(self, text="x", channel=CH, **extra):
         self.hook()
         self.state(quiet_until=0)
-        message = self.api.say(text, channel=channel)
+        message = self.api.say(text, channel=channel, **extra)
         self.assertEqual(self.hook()[2]["message_ids"], [message])
         return message, self.cli("next")
 
@@ -382,6 +382,32 @@ class Case(unittest.TestCase):
         self.cli("skip", message)
         _, got = self.ask(channel=private)
         self.assertEqual([n["text"] for n in got["notes"]], ["内緒"])
+
+    def test_new_install_only_talks_until_the_owner_allows_more(self):
+        off = dict.fromkeys(muse_discord.ABILITIES, False)
+        self.cli("configure", "--trigger", "all")  # an install from before the settings
+        for line in ("send files: on", "notes: on"):
+            self.assertIn(line, self.run_cli("check").stdout)
+        self.configure(ALLOWED_CHANNEL_IDS="")
+        self.cli("configure", "--channel", CH)
+        wanted, got = self.ask(attachments=[self.api.attach("a.png", b"1")])
+        self.assertEqual(got["abilities"], off)
+        self.assertNotIn("notes", got)
+        self.assertIn("turned notes off", self.run_cli("remember", wanted, text="x").stderr)
+        self.assertFalse((self.dir / "notes.json").exists())
+        self.assertNotIn("outbox", got)
+        path = self.outbox("a.png", b"1")
+        self.assertIn("not allowed", self.run_cli("download", wanted).stderr)
+        self.assertIn("not allowed", self.run_cli("reply", wanted, "--attach", path).stderr)
+        self.assertNotIn("file downloads", self.run_cli("check").stdout)
+        self.api.file_auth.clear()
+        self.cli("configure", "--receive-files", "on")
+        self.assertEqual(self.cli("next")["abilities"], {**off, "receive_files": True})
+        self.assertEqual(len(self.cli("download", wanted)["files"]), 1)
+        self.assertIn("not allowed", self.run_cli("reply", wanted, "--attach", path).stderr)
+        self.cli("configure", "--send-files", "on", "--web-search", "on")
+        self.assertEqual(self.cli("reply", wanted, "--attach", path)["status"], "sent")
+        self.assertEqual(self.api.file_auth, [None])
 
     def test_note_limits_and_owner_control(self):
         message, _ = self.ask()
@@ -824,21 +850,16 @@ class Case(unittest.TestCase):
         self.api.permissions = muse_discord.ADMINISTRATOR
         self.assertEqual(self.cli("discover")["servers"][0]["missing_permissions"], [])
 
-    def test_import_token(self):
-        token = "A" * 24 + "." + "b" * 6 + "." + "c" * 38
-        source = self.dir / "token.txt"
-        source.write_text("Bot " + token + "\r\n")
-        run = self.run_cli("import-token", str(source))
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertNotIn(token, run.stdout)
-        self.assertFalse(source.exists())
+    def test_token_from_an_old_install_can_move_to_secure_storage(self):
+        self.assertIn("token storage: WARNING", self.run_cli("check").stdout)
+        self.assertNotEqual(self.run_cli("forget-token").returncode, 0)  # nowhere else yet
         config = self.dir / "config.env"
-        self.assertIn(f"DISCORD_TOKEN={token}\n", config.read_text())
-        self.assertIn(f"ALLOWED_USER_IDS={ALICE}\n", config.read_text())
-        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
-        source.write_text("これは違う")
-        self.assertNotEqual(self.run_cli("import-token", str(source)).returncode, 0)
-        self.assertTrue(source.exists())
+        self.assertIn(f"DISCORD_TOKEN={TOKEN}\n", config.read_text())
+        self.use_secure_storage()
+        self.assertEqual(self.cli("forget-token")["status"], "removed")
+        self.assertNotIn(TOKEN, config.read_text())
+        self.assertNotIn("token storage", self.run_cli("check").stdout)
+        self.assertEqual(self.cli("forget-token")["status"], "nothing_to_remove")
 
     def test_readable_config_and_token_in_reply_are_refused(self):
         self.hook()

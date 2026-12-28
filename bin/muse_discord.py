@@ -9,7 +9,7 @@ hook's output.
   discover              list the bot's owner, invite link, servers and channels
   people                list who has written lately in the allowed channels
   configure ...         save the allowed people and channels (see --help)
-  import-token FILE     fallback: take the token from a file, then delete the file
+  forget-token          removes a token that an old version kept in config.env
   check [--send]        verify the config, the token and channel access
   poll [--dry-run]      used by bin/poll.sh; prints "kind<TAB>reason<TAB>json"
   next [--wait SEC]     used by the worker; prints the oldest unanswered message
@@ -44,7 +44,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 # Discord refuses the default name of Python's urllib with HTTP 403.
 USER_AGENT = f"DiscordBot (https://example.com/muse-discord-hook, {VERSION})"
 API = "https://discord.com/api/v10"
@@ -61,6 +61,7 @@ PERMISSIONS = {
     "Attach Files": 1 << 15, "Add Reactions": 1 << 6, "Send Messages in Threads": 1 << 38,
 }
 ADMINISTRATOR = 1 << 3
+ABILITIES = ("receive_files", "send_files", "web_search")  # besides talking
 PRIVATE_THREAD = 12       # channel type
 FILE_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
 FILE_LIMIT = 20 * 1024 * 1024     # Discord's default limit for one file
@@ -158,7 +159,8 @@ class Config:
                 raise ConfigError(f"{key} must be between {low} and {high}")
             return value
 
-        # Normally empty: the token is then in Muse's secure storage.
+        # Empty in new installs: the token is in Muse's secure storage. Versions up
+        # to 0.6 could put it here, and those installs keep working.
         self.token = get("DISCORD_TOKEN")
         if self.token and not re.fullmatch(r"[\x21-\x7e]+", self.token):
             raise ConfigError("DISCORD_TOKEN contains invalid characters")
@@ -173,7 +175,15 @@ class Config:
         self.share_memory = get("SHARE_MEMORY")
         if self.share_memory not in ("", "on", "off"):
             raise ConfigError("SHARE_MEMORY must be on or off")
-        self.notes = get("NOTES", "on")
+        # What Muse may do besides talking. A new install saves "off" for each; an
+        # install from before these settings has none of them and stays as it was.
+        self.abilities = {}
+        for name in ABILITIES:
+            value = get(name.upper(), "on")
+            if value not in ("on", "off"):
+                raise ConfigError(f"{name.upper()} must be on or off")
+            self.abilities[name] = value == "on"
+        self.notes = get("NOTES", "on")  # as above
         if self.notes not in ("on", "off"):
             raise ConfigError("NOTES must be on or off")
         self.block = number("POLL_BLOCK_SECONDS", 240, 0, 540)
@@ -742,7 +752,9 @@ def take(cfg, api, store, bot_id):
     if cfg.notes == "on":
         result["notes"] = read_notes(cfg)["places"].get(notes_place(item), [])
     result["share_memory"] = cfg.share_memory == "on"
-    result["outbox"] = str(cfg.dir / "outbox")
+    result["abilities"] = cfg.abilities
+    if cfg.abilities["send_files"]:
+        result["outbox"] = str(cfg.dir / "outbox")
     result["more_waiting"] = len(ids) - 1
     return result
 
@@ -889,6 +901,8 @@ def cmd_reply(args):
     tidy(cfg.dir / "outbox")
     text = "" if args.attach and not args.file else read_text(args)
     parts = split(text) or ([""] if args.attach else [])
+    if args.attach and not cfg.abilities["send_files"]:
+        raise ConfigError("the owner has not allowed sending files")
     if not parts:
         raise ConfigError("the reply is empty")
     check_outgoing(cfg, text)
@@ -958,6 +972,8 @@ def where(store, message_id, *keys):
 
 def cmd_download(args):
     cfg = Config()
+    if not cfg.abilities["receive_files"]:
+        raise ConfigError("the owner has not allowed receiving files")
     api, store = Discord(cfg), Store(cfg.dir)
     channel = where(store, args.message_id, "pending", "handled")
     target = args.source or args.message_id
@@ -1156,18 +1172,24 @@ def missing_permissions(guild):
     return [name for name, bit in PERMISSIONS.items() if not held & bit]
 
 
-def cmd_discover(_args):
-    api = Discord(Config(setup=True))
+def first_call(api):
+    """Get the bot's application, and learn how its token was stored."""
     try:
-        application = api.call("GET", "/applications/@me")
+        return api.call("GET", "/applications/@me")
     except RefusedToken:
         if api.token:
             raise
-        # Discord wants "Bot TOKEN". The owner may have stored it with or without
-        # the word Bot, which cannot be seen from here, so try the other form.
-        api.add_bot = not api.add_bot
-        application = api.call("GET", "/applications/@me")
-        save_settings({"ADD_BOT_PREFIX": "1" if api.add_bot else "0"})
+    # Discord wants "Bot TOKEN". The owner may have stored it with or without
+    # the word Bot, which cannot be seen from here, so try the other form.
+    api.add_bot = not api.add_bot
+    application = api.call("GET", "/applications/@me")
+    save_settings({"ADD_BOT_PREFIX": "1" if api.add_bot else "0"})
+    return application
+
+
+def cmd_discover(_args):
+    api = Discord(Config(setup=True))
+    application = first_call(api)
     servers = []
     for guild in api.call("GET", "/users/@me/guilds"):
         channels = api.call("GET", f"/guilds/{guild['id']}/channels")
@@ -1223,7 +1245,12 @@ def cmd_configure(args):
                           "for a verified bot it cannot be done from here")
     if args.message_content and (args.message_content == "on") != bool(flags & MESSAGE_CONTENT):
         api.call("PATCH", "/applications/@me", body={"flags": flags ^ 1 << 19})
-    changes = {"NOTES": args.notes} if args.notes else {}
+    changes = {}
+    for name in (*ABILITIES, "notes"):
+        # No channels yet means a new install, which starts with talking only.
+        value = getattr(args, name) or (None if cfg.channels else "off")
+        if value:
+            changes[name.upper()] = value
     changes |= {"ALLOWED_CHANNEL_IDS": ",".join(dict.fromkeys(channels)),
                 "ALLOWED_USER_IDS": ",".join(users)}
     if args.trigger:
@@ -1234,16 +1261,16 @@ def cmd_configure(args):
     show({"status": "saved", "channels": len(set(channels)), "people": len(users)})
 
 
-def cmd_import_token(args):
-    path = Path(args.file)
-    token = path.read_text(encoding="utf-8-sig").strip()
-    token = re.sub(r"^Bot\s+", "", token)
-    if not re.fullmatch(TOKEN_SHAPE, token):
-        raise ConfigError("the file must hold a Discord bot token and nothing else; "
-                          "nothing was saved")
-    save_settings({"DISCORD_TOKEN": token})
-    path.unlink()
-    show({"status": "saved", "file": "deleted"})
+def cmd_forget_token(_args):
+    """Versions up to 0.6 could keep the token in config.env. Drop it from there."""
+    cfg = Config(setup=True)
+    if not cfg.token:
+        show({"status": "nothing_to_remove"})
+        return
+    cfg.token = ""
+    first_call(Discord(cfg))  # secure storage must work first, or the bot would stop
+    save_settings({"DISCORD_TOKEN": ""})
+    show({"status": "removed"})
 
 
 def cmd_check(args):
@@ -1251,6 +1278,9 @@ def cmd_check(args):
     api = Discord(cfg)
     me = api.call("GET", "/users/@me")
     print(f"token: ok, bot {me['username']} ({me['id']})")
+    if cfg.token:
+        print("token storage: WARNING, plain text in config.env. Put the token in secure "
+              "storage, then run the forget-token command")
     for channel in cfg.channels:
         # Without Read Message History, Discord returns an empty list, not an error.
         if api.messages(channel, limit=1):
@@ -1271,16 +1301,19 @@ def cmd_check(args):
         print(f"threads: ok, {len(api.threads(cfg.channels))} active")
     except (ConfigError, TemporaryError) as error:
         print(f"threads: WARNING, {error}")
-    try:
-        # A small public picture, only to see that downloads get through.
-        host = api.base if api.base != API else "https://cdn.discordapp.com"
-        api.fetch_part(host + "/embed/avatars/0.png")
-        print("file downloads: reachable")
-    except (ConfigError, TemporaryError) as error:
-        print(f"file downloads: WARNING, {error}")
+    if cfg.abilities["receive_files"]:
+        try:
+            # A small public picture, only to see that downloads get through.
+            host = api.base if api.base != API else "https://cdn.discordapp.com"
+            api.fetch_part(host + "/embed/avatars/0.png")
+            print("file downloads: reachable")
+        except (ConfigError, TemporaryError) as error:
+            print(f"file downloads: WARNING, {error}")
     intent = api.call("GET", "/applications/@me").get("flags", 0) & MESSAGE_CONTENT
     print("message content intent: " + ("on" if intent else "off"))
     print("share memory: " + (cfg.share_memory or "not chosen yet, so off"))
+    for name, on in cfg.abilities.items():
+        print(f"{name.replace('_', ' ')}: {'on' if on else 'off'}")
     print(f"notes: {cfg.notes}")
     print(f"trigger: {cfg.trigger}, allowed users: {len(cfg.users)}")
 
@@ -1314,9 +1347,12 @@ def main():
                            help="the bot's Message Content Intent")
     configure.add_argument("--share-memory", choices=("on", "off"),
                            help="whether Muse may use a little of its memory in answers")
+    for name in ABILITIES:
+        configure.add_argument("--" + name.replace("_", "-"), choices=("on", "off"),
+                               help="whether Muse may do this when asked on Discord")
     configure.add_argument("--notes", choices=("on", "off"),
                            help="whether Muse keeps notes about the talk in each channel")
-    add("import-token", cmd_import_token).add_argument("file")
+    add("forget-token", cmd_forget_token)
     add("check", cmd_check).add_argument("--send", action="store_true")
     add("poll", cmd_poll).add_argument("--dry-run", action="store_true")
     add("next", cmd_next).add_argument("--wait", type=int, default=0)
