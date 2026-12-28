@@ -50,7 +50,7 @@ Museのチャットで「Discordの〇〇は、友人の△△」と教えると
 
 ## 始め方
 
-1人につき1つ、自分のDiscord Botを作り、自分のMuseで動かします。スキルのzip（`muse-discord-hook.zip`）をMuseのチャットに添付すると、Museが何をするかを説明します。「はい」と答えると、設定を順番に案内します。
+1人につき1つ、自分のDiscord Botを作り、自分のMuseで動かします。[最新のzip（`muse-discord-hook.zip`）](https://github.com/Kossy3/muse-discord-hook/releases/latest/download/muse-discord-hook.zip) をダウンロードして、Museのチャットに添付すると、Museが何をするかを説明します。「はい」と答えると、設定を順番に案内します。
 
 添付だけで始まらないときは、「設定して」と送ってください。
 
@@ -136,7 +136,11 @@ Message Content IntentはDiscord側の設定です。これもMuseに頼めば�
 python3 -m unittest discover -s tests
 ```
 
-## 配布用のzipを作る
+## 新しい版を公開する
+
+`bin/muse_discord.py` の `VERSION` を上げて `main` にpushすると、GitHub Actionsがテストを実行し、配布用のzipを [Releases](https://github.com/Kossy3/muse-discord-hook/releases) に公開します。`VERSION` が同じままなら、何も公開しません。
+
+手元で同じzipを作るときは、次のコマンドを使います。
 
 ```bash
 git archive --format=zip --prefix=muse-discord-hook/ -o muse-discord-hook.zip HEAD
