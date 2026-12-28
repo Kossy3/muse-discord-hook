@@ -21,6 +21,7 @@ hook's output.
   edit ID, delete ID    used by the worker; changes a message the bot sent
   remember ID, forget ID NOTE
                         used by the worker; keeps or drops a note for that channel
+  person [ID --name N]  for the owner; shows, registers or removes who an account is
   notes [--delete NOTE | --clear]
                         for the owner; shows or deletes the notes
   skip ID               used by the worker; marks a message handled, no reply
@@ -44,7 +45,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 # Discord refuses the default name of Python's urllib with HTTP 403.
 USER_AGENT = f"DiscordBot (https://example.com/muse-discord-hook, {VERSION})"
 API = "https://discord.com/api/v10"
@@ -69,6 +70,7 @@ UPLOAD_LIMIT = 24 * 1024 * 1024   # its limit for one request is 25 MiB
 DOWNLOAD_LIMIT = 2 * FILE_LIMIT  # members with Nitro can post larger files
 SMALL_PART = 32 * 1024    # download step when longer answers do not get through
 MAX_SAY = 5               # lines sent on the way to one answer
+PERSON_LENGTH = 40        # characters in a registered name or relation
 NOTE_LENGTH = 200         # characters in one note
 NOTES_PER_CHANNEL = 30    # they are read at every wake, so keep them few
 TYPING_EVERY = 8          # the typing sign fades after about 10 seconds
@@ -183,6 +185,10 @@ class Config:
             if value not in ("on", "off"):
                 raise ConfigError(f"{name.upper()} must be on or off")
             self.abilities[name] = value == "on"
+        # May Muse look at its own record of a registered person?
+        self.person_records = get("PERSON_RECORDS", "off")
+        if self.person_records not in ("on", "off"):
+            raise ConfigError("PERSON_RECORDS must be on or off")
         self.notes = get("NOTES", "on")  # as above
         if self.notes not in ("on", "off"):
             raise ConfigError("NOTES must be on or off")
@@ -690,7 +696,7 @@ def cmd_poll(args):
 
 # ------------------------------------------------------------------ worker
 
-def readable(cfg, bot_id, message):
+def readable(cfg, bot_id, message, persons):
     """A message as the worker sees it. Text from people not allowed is left out."""
     author = message["author"]
     mine = author["id"] == bot_id
@@ -704,6 +710,8 @@ def readable(cfg, bot_id, message):
         result["author"] = "(someone not on the allowlist)"
         result["content"] = None
         return result
+    if author["id"] in persons:
+        result["person"] = {k: v for k, v in persons[author["id"]].items() if k != "record"}
     text = message.get("content", "")
     for user in message.get("mentions", []):
         name = "you" if user["id"] == bot_id else user.get("global_name") or user["username"]
@@ -714,6 +722,17 @@ def readable(cfg, bot_id, message):
             {"filename": a["filename"], "type": a.get("content_type"), "bytes": a.get("size")}
             for a in message["attachments"]]
     return result
+
+
+def read_persons(cfg):
+    """Discord user ID -> {name, relation?, record?}, registered by the owner."""
+    path = cfg.dir / "persons.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise ConfigError(f"{path} is damaged; move it away to start fresh") from None
 
 
 def take(cfg, api, store, bot_id):
@@ -738,10 +757,15 @@ def take(cfg, api, store, bot_id):
             state["pending"].pop(message_id, None)
     api.typing(channel)
     message = recent[0]
-    result = {"status": "message", **readable(cfg, bot_id, message)}
+    persons = read_persons(cfg)
+    result = {"status": "message", **readable(cfg, bot_id, message, persons)}
+    record = persons.get(message["author"]["id"], {}).get("record")
+    if record and cfg.person_records == "on":
+        result["person_record"] = record
     if message.get("referenced_message"):
-        result["in_reply_to"] = readable(cfg, bot_id, message["referenced_message"])
-    result["earlier_messages"] = [readable(cfg, bot_id, m) for m in reversed(recent[1:])]
+        result["in_reply_to"] = readable(cfg, bot_id, message["referenced_message"], persons)
+    result["earlier_messages"] = [
+        readable(cfg, bot_id, m, persons) for m in reversed(recent[1:])]
     result["in_thread"] = item.get("parent", channel) != channel
     # A worker before this one may have sent something and then stopped.
     said = [m for m in api.messages(channel, after=message_id, limit=100)
@@ -1214,7 +1238,7 @@ def cmd_people(_args):
     cfg = Config(setup=True)
     if not cfg.channels:
         raise ConfigError("choose the channels first, with the configure command")
-    api, people = Discord(cfg), {}
+    api, people, persons = Discord(cfg), {}, read_persons(cfg)
     for channel in cfg.channels:
         for message in api.messages(channel, limit=100):
             author = message["author"]
@@ -1222,8 +1246,43 @@ def cmd_people(_args):
                 people[author["id"]] = {
                     "id": author["id"],
                     "name": author.get("global_name") or author["username"],
-                    "username": author["username"], "allowed": author["id"] in cfg.users}
+                    "username": author["username"], "allowed": author["id"] in cfg.users,
+                    "registered_as": persons.get(author["id"], {}).get("name")}
     show(list(people.values()))
+
+
+def cmd_person(args):
+    cfg = Config(setup=True)
+    given = {key: " ".join(value.split()) for key in ("name", "relation", "record")
+             if (value := getattr(args, key)) is not None}
+    if not args.user_id:
+        if given or args.remove:
+            raise ConfigError("give the person's Discord ID; the people command lists them")
+        show({"person_records": cfg.person_records, "persons": read_persons(cfg)})
+        return
+    if not (args.user_id.isascii() and args.user_id.isdigit()):
+        raise ConfigError("the person must be given as a numeric Discord ID")
+    for key in ("name", "relation"):
+        if len(given.get(key, "")) > PERSON_LENGTH:
+            raise ConfigError(f"the {key} is over {PERSON_LENGTH} characters")
+    if given.get("record"):
+        path = Path(given["record"]).expanduser()
+        inside = any(pair == ("memory", "people") for pair in zip(path.parts, path.parts[1:]))
+        if not path.is_absolute() or ".." in path.parts or not inside:
+            raise ConfigError("the record must be a full path under Muse's memory/people")
+        given["record"] = str(path)
+    with Store(cfg.dir).lock("persons.lock"):
+        persons = read_persons(cfg)
+        if args.remove:
+            status = "removed" if persons.pop(args.user_id, None) else "not_found"
+        else:
+            # An empty value takes that entry away.
+            merged = {k: v for k, v in {**persons.get(args.user_id, {}), **given}.items() if v}
+            if not merged.get("name"):
+                raise ConfigError("give a --name")
+            persons[args.user_id], status = merged, "saved"
+        write_private(cfg.dir / "persons.json", json.dumps(persons, ensure_ascii=False))
+    show({"status": status, "person": persons.get(args.user_id)})
 
 
 def cmd_configure(args):
@@ -1255,6 +1314,8 @@ def cmd_configure(args):
                 "ALLOWED_USER_IDS": ",".join(users)}
     if args.trigger:
         changes["TRIGGER"] = args.trigger
+    if args.person_records:
+        changes["PERSON_RECORDS"] = args.person_records
     if args.share_memory:
         changes["SHARE_MEMORY"] = args.share_memory
     save_settings(changes)
@@ -1315,6 +1376,7 @@ def cmd_check(args):
     for name, on in cfg.abilities.items():
         print(f"{name.replace('_', ' ')}: {'on' if on else 'off'}")
     print(f"notes: {cfg.notes}")
+    print(f"person records: {cfg.person_records}, registered people: {len(read_persons(cfg))}")
     print(f"trigger: {cfg.trigger}, allowed users: {len(cfg.users)}")
 
 
@@ -1347,6 +1409,8 @@ def main():
                            help="the bot's Message Content Intent")
     configure.add_argument("--share-memory", choices=("on", "off"),
                            help="whether Muse may use a little of its memory in answers")
+    configure.add_argument("--person-records", choices=("on", "off"),
+                           help="whether Muse may look at its own record of a registered person")
     for name in ABILITIES:
         configure.add_argument("--" + name.replace("_", "-"), choices=("on", "off"),
                                help="whether Muse may do this when asked on Discord")
@@ -1375,6 +1439,12 @@ def main():
     edit.add_argument("message_id")
     edit.add_argument("--file")
     add("delete", cmd_delete).add_argument("message_id")
+    person = add("person", cmd_person)
+    person.add_argument("user_id", nargs="?")
+    person.add_argument("--name", help="what Muse may call the person in public")
+    person.add_argument("--relation", help="to the owner, in a few words")
+    person.add_argument("--record", metavar="PATH", help="Muse's own record of the person")
+    person.add_argument("--remove", action="store_true")
     keep = add("remember", cmd_remember)
     keep.add_argument("message_id")
     keep.add_argument("--file")

@@ -409,6 +409,44 @@ class Case(unittest.TestCase):
         self.assertEqual(self.cli("reply", wanted, "--attach", path)["status"], "sent")
         self.assertEqual(self.api.file_auth, [None])
 
+    def test_registered_people_are_known_by_id(self):
+        record = "/home/hatch/memory/people/hanako.md"
+        self.configure(ALLOWED_USER_IDS=f"{ALICE},222")
+        self.cli("person", ALICE, "--name", "花子", "--relation", "持ち主の 友人",
+                 "--record", record)
+        self.cli("person", MALLORY, "--name", "秘密の名前")
+        self.assertEqual((self.dir / "persons.json").stat().st_mode & 0o777, 0o600)
+        self.hook()
+        self.api.say("私は花子です", author="222", mention=False)
+        self.api.say("x", author=MALLORY, mention=False)
+        wanted = self.api.say("名前を変えた", global_name="別の名前")
+        self.hook()
+        got = self.cli("next")
+        self.assertEqual(got["person"], {"name": "花子", "relation": "持ち主の 友人"})
+        for earlier in got["earlier_messages"]:  # a claim, and someone not allowed
+            self.assertNotIn("person", earlier)
+        self.assertNotIn("秘密の名前", json.dumps(got, ensure_ascii=False))
+        self.assertNotIn("person_record", got)  # off unless the owner turns it on
+        self.assertNotIn(record, json.dumps(got))
+        self.cli("configure", "--person-records", "on")
+        self.assertEqual(self.cli("next")["person_record"], record)
+        self.assertEqual({p["id"]: p["registered_as"] for p in self.cli("people")},
+                         {ALICE: "花子", "222": None, MALLORY: "秘密の名前"})
+        self.cli("person", ALICE, "--record", "")
+        self.assertNotIn("person_record", self.cli("next"))
+        self.cli("person", ALICE, "--remove")
+        self.assertNotIn("person", self.cli("next"))
+        self.assertEqual(list(self.cli("person")["persons"]), [MALLORY])
+        self.cli("skip", wanted)
+
+    def test_person_entries_are_checked(self):
+        for wrong in ((ALICE,), ("abc", "--name", "x"), (ALICE, "--name", "あ" * 41),
+                      ("--name", "x"), (ALICE, "--name", "x", "--record", "/etc/passwd"),
+                      (ALICE, "--name", "x", "--record", "/h/memory/people/../../x"),
+                      (ALICE, "--name", "x", "--record", "memory/people/x.md")):
+            self.assertNotEqual(self.run_cli("person", *wrong).returncode, 0, wrong)
+        self.assertEqual(self.cli("person")["persons"], {})
+
     def test_note_limits_and_owner_control(self):
         message, _ = self.ask()
         for text in ("", "あ" * 201, f"a {TOKEN}"):
