@@ -45,7 +45,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 # Discord refuses the default name of Python's urllib with HTTP 403.
 USER_AGENT = f"DiscordBot (https://example.com/muse-discord-hook, {VERSION})"
 API = "https://discord.com/api/v10"
