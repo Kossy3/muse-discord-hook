@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """muse-discord-hook: lets a Muse hook watch Discord and a Muse worker reply.
 
-Python standard library only. Talks to the Discord REST API and nothing else.
+Python standard library only. Talks to Discord (its REST API and file server) and
+nothing else.
 Message text is never executed, and never written to the state file or to the
 hook's output.
 
@@ -12,26 +13,40 @@ hook's output.
   check [--send]        verify the config, the token and channel access
   poll [--dry-run]      used by bin/poll.sh; prints "kind<TAB>reason<TAB>json"
   next [--wait SEC]     used by the worker; prints the oldest unanswered message
-  reply ID [--file F]   used by the worker; reads the reply from F or stdin
+  download ID [--from]  used by the worker; saves a message's attachments
+  say ID [--file F]     used by the worker; sends a line while still working on it
+  reply ID [--file F] [--attach PATH]
+                        used by the worker; sends text from F or stdin, and files
+  react ID EMOJI        used by the worker; adds a reaction
+  edit ID, delete ID    used by the worker; changes a message the bot sent
+  remember ID, forget ID NOTE
+                        used by the worker; keeps or drops a note for that channel
+  notes [--delete NOTE | --clear]
+                        for the owner; shows or deletes the notes
   skip ID               used by the worker; marks a message handled, no reply
   status                show the cursors and unanswered messages (no text)
 """
 import argparse
 import contextlib
 import fcntl
+import http.client
 import importlib.util
 import json
 import os
 import re
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
-VERSION = "0.2.1"
+VERSION = "0.6.0"
+# Discord refuses the default name of Python's urllib with HTTP 403.
+USER_AGENT = f"DiscordBot (https://example.com/muse-discord-hook, {VERSION})"
 API = "https://discord.com/api/v10"
 DISCORD_EPOCH_MS = 1420070400000
 MAX_UNITS = 2000          # Discord's limit for one message
@@ -41,7 +56,23 @@ AFTER_REPLY_QUIET = 90    # after a reply, until the worker asks for the next on
 MAX_WAKES = 4             # wakes per message before giving up on it
 OUTAGE_ALERT = 900        # seconds of failed polls before telling the owner
 MESSAGE_CONTENT = 1 << 18 | 1 << 19       # application flags; the second is for small bots
-INVITE_PERMISSIONS = 1 << 10 | 1 << 11 | 1 << 16  # view channels, send, read history
+PERMISSIONS = {
+    "View Channels": 1 << 10, "Send Messages": 1 << 11, "Read Message History": 1 << 16,
+    "Attach Files": 1 << 15, "Add Reactions": 1 << 6, "Send Messages in Threads": 1 << 38,
+}
+ADMINISTRATOR = 1 << 3
+PRIVATE_THREAD = 12       # channel type
+FILE_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
+FILE_LIMIT = 20 * 1024 * 1024     # Discord's default limit for one file
+UPLOAD_LIMIT = 24 * 1024 * 1024   # its limit for one request is 25 MiB
+DOWNLOAD_LIMIT = 2 * FILE_LIMIT  # members with Nitro can post larger files
+SMALL_PART = 32 * 1024    # download step when longer answers do not get through
+MAX_SAY = 5               # lines sent on the way to one answer
+NOTE_LENGTH = 200         # characters in one note
+NOTES_PER_CHANNEL = 30    # they are read at every wake, so keep them few
+TYPING_EVERY = 8          # the typing sign fades after about 10 seconds
+TYPING_FOR = 240          # stop showing it if no answer has come by then
+THREADS_EVERY = 10        # seconds between looks for active threads
 TOKEN_SHAPE = r"[\w-]{20,}\.[\w-]{5,}\.[\w-]{25,}"
 CREDENTIAL = "custom.discord-bot"  # the name in Muse's secure storage
 # Muse's own helper for secure storage. Its location has changed between versions.
@@ -138,6 +169,13 @@ class Config:
         self.trigger = get("TRIGGER", "mention")
         if self.trigger not in ("mention", "all"):
             raise ConfigError("TRIGGER must be mention or all")
+        # May Muse use a little of what it remembers about the owner? Empty: not asked yet.
+        self.share_memory = get("SHARE_MEMORY")
+        if self.share_memory not in ("", "on", "off"):
+            raise ConfigError("SHARE_MEMORY must be on or off")
+        self.notes = get("NOTES", "on")
+        if self.notes not in ("on", "off"):
+            raise ConfigError("NOTES must be on or off")
         self.block = number("POLL_BLOCK_SECONDS", 240, 0, 540)
         self.interval = number("POLL_INTERVAL_SECONDS", 3, 2, 60)
         self.context = number("CONTEXT_MESSAGES", 15, 0, 50)
@@ -178,6 +216,8 @@ class Discord:
             context.load_verify_locations(ca)
         self.opener = urllib.request.build_opener(
             NoRedirect, urllib.request.HTTPSHandler(context=context))
+        self.typed_at = self.threads_at = float("-inf")
+        self.guilds = {}
 
     def authorize(self, request):
         if self.token:
@@ -196,22 +236,27 @@ class Discord:
         if self.add_bot:
             request.add_header("Authorization", "Bot " + request.get_header("Authorization", ""))
 
-    def call(self, method, path, body=None, query=None, patience=10):
-        """One API call. `patience` is the total seconds to wait on rate limits."""
+    def call(self, method, path, body=None, query=None, patience=10, files=()):
+        """One API call. `patience` is the total seconds to wait on rate limits.
+
+        `files` is a list of (name, bytes) to upload along with the body.
+        """
         url = self.base + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
         data = None if body is None else json.dumps(body).encode()
-        headers = {
-            "User-Agent": f"DiscordBot (https://example.com/muse-discord-hook, {VERSION})",
-        }
-        if data is not None:
+        headers = {"User-Agent": USER_AGENT}
+        if files:
+            boundary = uuid.uuid4().hex
+            data, headers["Content-Type"] = (
+                multipart(boundary, data, files), f"multipart/form-data; boundary={boundary}")
+        elif data is not None:
             headers["Content-Type"] = "application/json"
         while True:
             request = urllib.request.Request(url, data, headers, method=method)
             self.authorize(request)
             try:
-                with self.opener.open(request, timeout=15) as response:
+                with self.opener.open(request, timeout=90 if files else 15) as response:
                     raw = response.read()
                     return json.loads(raw) if raw else None
             except urllib.error.HTTPError as error:
@@ -256,9 +301,133 @@ class Discord:
     def messages(self, channel, **query):
         return self.call("GET", f"/channels/{channel}/messages", query=query)
 
+    def guild_of(self, channel):
+        if channel not in self.guilds:
+            self.guilds[channel] = self.call("GET", f"/channels/{channel}").get("guild_id")
+        return self.guilds[channel]
+
+    def threads(self, channels):
+        """Active threads under the given channels."""
+        found = []
+        for guild in {self.guild_of(c) for c in channels} - {None}:
+            found += self.call("GET", f"/guilds/{guild}/threads/active")["threads"]
+        return [t for t in found if t.get("parent_id") in channels and t["id"] not in channels]
+
+    def fetch_part(self, url, start=0, length=None):
+        """GET a file, or part of it, without the token: the file server needs none.
+
+        Returns (offset, data, total). The data may be shorter than asked for,
+        because a connection that ends early is not an error here.
+        """
+        self.check_file_url(url)
+        headers = {"User-Agent": USER_AGENT}
+        if start or length:
+            headers["Range"] = f"bytes={start}-{start + length - 1 if length else ''}"
+        data, total = bytearray(), None
+        try:
+            request = urllib.request.Request(url, headers=headers)
+            with self.opener.open(request, timeout=30) as response:
+                if response.status == 206:
+                    part = re.fullmatch(r"bytes (\d+)-\d+/(\d+)",
+                                        response.headers.get("Content-Range", ""))
+                    if not part or int(part.group(1)) != start:
+                        raise TemporaryError("Discord's file server sent another part")
+                    total = int(part.group(2))
+                else:  # the whole file, also when a part was asked for
+                    start, total = 0, int(response.headers.get("Content-Length") or 0) or None
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    while len(data) <= DOWNLOAD_LIMIT and (chunk := response.read1(65536)):
+                        data += chunk
+        except urllib.error.HTTPError as error:
+            raise TemporaryError(f"Discord's file server returned HTTP {error.code}") from None
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            reason = getattr(error, "reason", error)
+            raise TemporaryError(
+                f"cannot reach Discord's file server ({type(reason).__name__})") from None
+        return start, bytes(data), total
+
+    def check_file_url(self, url):
+        parsed = urllib.parse.urlsplit(url)
+        testing = self.base != API and url.startswith(self.base + "/")
+        if not testing and (parsed.scheme != "https" or parsed.hostname not in FILE_HOSTS):
+            raise ConfigError("the attachment is not on Discord's file server")
+
+    def fetch_with_curl(self, url):
+        """The whole file by another program, in case Python's way is what gets cut."""
+        self.check_file_url(url)
+        protocol = "=https" if self.base == API else "=http"
+        try:
+            run = subprocess.run(
+                ["curl", "-q", "-sS", "--fail", "--proto", protocol, "--max-time", "60",
+                 "--max-filesize", str(DOWNLOAD_LIMIT), "-A", USER_AGENT, "--url", url],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=70)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise TemporaryError(f"curl did not work ({type(error).__name__})") from None
+        if not run.stdout:
+            raise TemporaryError(f"curl stopped with code {run.returncode}")
+        return run.stdout
+
+    def fetch_attachment(self, attachment):
+        """Download an attachment. Returns (data, attempts, error).
+
+        On some networks every connection is cut after some 100 KB. So go on from
+        where the last one ended, then in small parts, then with curl.
+        """
+        url, size = attachment["url"], attachment.get("size") or 0
+        if size > DOWNLOAD_LIMIT:
+            raise ConfigError("the attachment is too large")
+        data, total, attempts, problem = b"", None, [], None
+        small, stalled, deadline = False, 0, time.monotonic() + 150
+        while stalled < 3 and time.monotonic() < deadline:
+            offset, got = len(data), b""
+            attempt = {"route": "small parts" if small else "continue" if offset else "normal",
+                       "from": offset}
+            try:
+                start, got, total = self.fetch_part(url, offset, SMALL_PART if small else None)
+                if start + len(got) > offset:
+                    data = data[:start] + got
+            except TemporaryError as error:
+                problem = attempt["error"] = str(error)
+            attempt["got"] = len(got)
+            attempts.append(attempt)
+            if len(data) > DOWNLOAD_LIMIT:
+                raise ConfigError("the attachment is too large")
+            if total and len(data) >= max(total, size):
+                return data, attempts, None
+            if len(data) > offset:
+                stalled = 0
+            else:
+                small, stalled = True, stalled + 1
+                time.sleep(1)
+        attempt = {"route": "curl", "from": 0, "got": 0}
+        attempts.append(attempt)
+        try:
+            got = self.fetch_with_curl(url)
+            attempt["got"] = len(got)
+            data = max(data, got, key=len)
+        except TemporaryError as error:
+            attempt["error"] = str(error)
+        if data and len(data) >= (total or size or 1):
+            return data, attempts, None  # all the server has; may differ from `size`
+        if data:
+            problem = f"the download was cut off: got {len(data)} of {total or size} bytes"
+        return data, attempts, problem or "nothing was received"
+
     def typing(self, channel):
+        self.typed_at = time.monotonic()
         with contextlib.suppress(ConfigError, TemporaryError):
             self.call("POST", f"/channels/{channel}/typing", body={}, patience=0)
+
+
+def multipart(boundary, payload, files):
+    chunks = [(b'form-data; name="payload_json"', b"application/json", payload)]
+    for index, (name, data) in enumerate(files):
+        chunks.append((f'form-data; name="files[{index}]"; filename="{name}"'.encode(),
+                       b"application/octet-stream", data))
+    mark = b"--" + boundary.encode()
+    return b"".join(
+        mark + b"\r\nContent-Disposition: " + disposition + b"\r\nContent-Type: " + kind
+        + b"\r\n\r\n" + data + b"\r\n" for disposition, kind, data in chunks) + mark + b"--\r\n"
 
 
 # ------------------------------------------------------------------- state
@@ -267,7 +436,12 @@ class Store:
     """state.json, shared by the hook and the worker under a file lock.
 
     cursors      channel -> newest message ID already looked at
-    pending      message ID -> {channel, wakes, parts?, sent?}, unanswered
+    pending      message ID -> {channel, parent, wakes, said?, parts?, files?, sent?},
+                 unanswered; for a thread, parent is the allowed channel it is in,
+                 and notes the place its notes belong to if that is not the parent
+    handled      message ID -> {channel, notes}, answered lately
+    mine         message ID -> channel, sent by the bot lately (edit, delete)
+    threads_since  messages in threads count from this point on
     quiet_until  the hook wakes nobody before this time: a worker is starting,
                  working, or waiting for a follow-up
     """
@@ -279,7 +453,7 @@ class Store:
 
     def read(self):
         state = {"cursors": {}, "pending": {}, "quiet_until": 0,
-                 "failing_since": 0, "alerted": False}
+                 "failing_since": 0, "alerted": False, "handled": {}, "mine": {}}
         if self.path.exists():
             try:
                 state.update(json.loads(self.path.read_text(encoding="utf-8")))
@@ -301,6 +475,21 @@ class Store:
             write_private(self.path, json.dumps(state, ensure_ascii=False))
 
 
+def allowed(cfg, item):
+    return item.get("parent", item["channel"]) in cfg.channels
+
+
+def notes_place(item):
+    """Notes are kept per channel. Threads share them, except private ones."""
+    return item.get("notes") or item.get("parent", item["channel"])
+
+
+def remember(state, key, message_id, value):
+    state[key][message_id] = value
+    for old in list(state[key])[:-200]:
+        del state[key][old]
+
+
 def message_time(message_id):
     return ((int(message_id) >> 22) + DISCORD_EPOCH_MS) / 1000
 
@@ -314,7 +503,13 @@ def wanted(cfg, bot_id, message):
         return False
     if time.time() - message_time(message["id"]) > cfg.max_age:
         return False
-    return cfg.trigger == "all" or any(u["id"] == bot_id for u in message.get("mentions", []))
+    if cfg.trigger == "all" or any(u["id"] == bot_id for u in message.get("mentions", [])):
+        return True
+    # A reply to the bot with the ping turned off. Without the Message Content
+    # Intent such a message comes empty, and there is nothing to answer.
+    replied = message.get("referenced_message") or {}
+    return (message.get("type") == 19 and replied.get("author", {}).get("id") == bot_id
+            and any(message.get(key) for key in ("content", "attachments", "sticker_items")))
 
 
 def collect(cfg, api, store, bot_id):
@@ -336,19 +531,50 @@ def collect(cfg, api, store, bot_id):
         except (ConfigError, TemporaryError) as error:
             problem = problem or error
             continue
-        if not found:
-            continue
-        with store.edit() as state:
-            # The hook and the worker can fetch the same message. Only the first
-            # to get here is past the cursor, so it is queued once.
-            seen = int(state["cursors"].get(channel, "0"))
-            for message in sorted(found, key=lambda m: int(m["id"])):
-                if int(message["id"]) > seen and wanted(cfg, bot_id, message):
-                    state["pending"][message["id"]] = {"channel": channel, "wakes": 0}
-            newest = max(int(m["id"]) for m in found)
-            state["cursors"][channel] = str(max(seen, newest))
+        queue(cfg, store, bot_id, channel, channel, found)
+    # Threads are an extra: trouble with them must not stop the channels.
+    with contextlib.suppress(ConfigError, TemporaryError):
+        collect_threads(cfg, api, store, bot_id)
     if problem:
         raise problem
+
+
+def collect_threads(cfg, api, store, bot_id):
+    if time.monotonic() - api.threads_at < THREADS_EVERY:
+        return
+    api.threads_at = time.monotonic()
+    threads = api.threads(cfg.channels)
+    with store.edit() as state:
+        now = int(time.time() * 1000 - DISCORD_EPOCH_MS) << 22
+        since = state.setdefault("threads_since", str(now))
+        cursors = dict(state["cursors"])
+    for thread in threads:
+        # A new thread is read from its start, an old one from when we began to look.
+        cursor = cursors.get(thread["id"]) or str(max(int(since), int(thread["id"]) - 1))
+        latest = thread.get("last_message_id")
+        if not latest or int(latest) <= int(cursor):
+            continue
+        with contextlib.suppress(ConfigError, TemporaryError):  # try the other threads
+            found = api.messages(thread["id"], after=cursor, limit=100)
+            queue(cfg, store, bot_id, thread["id"], thread["parent_id"],
+                  found or [{"id": latest}], private=thread.get("type") == PRIVATE_THREAD)
+
+
+def queue(cfg, store, bot_id, channel, parent, found, private=False):
+    """Move the cursor past `found` and add the messages Muse should answer."""
+    if not found:
+        return
+    with store.edit() as state:
+        # The hook and the worker can fetch the same message. Only the first
+        # to get here is past the cursor, so it is queued once.
+        seen = int(state["cursors"].get(channel, "0"))
+        for message in sorted(found, key=lambda m: int(m["id"])):
+            if int(message["id"]) > seen and "author" in message and wanted(cfg, bot_id, message):
+                state["pending"][message["id"]] = {
+                    "channel": channel, "parent": parent, "wakes": 0,
+                    "notes": channel if private else parent}
+        newest = max(int(m["id"]) for m in found)
+        state["cursors"][channel] = str(max(seen, newest))
 
 
 def oldest_first(pending):
@@ -363,8 +589,15 @@ def poll_pass(cfg, api, store, bot_id, dry_run):
         for channel in cfg.channels:
             api.messages(channel, limit=1)
         return None
-    if store.read()["quiet_until"] > time.time():
-        return None  # the worker does its own fetching
+    state = store.read()
+    if state["quiet_until"] > time.time():
+        # The worker does its own fetching. Show that an answer is on its way.
+        if time.monotonic() - api.typed_at >= TYPING_EVERY:
+            for message_id in oldest_first(state["pending"])[:1]:
+                item = state["pending"][message_id]
+                if item.get("typing_until", 0) > time.time():
+                    api.typing(item["channel"])
+        return None
 
     problem = None
     try:
@@ -379,12 +612,13 @@ def poll_pass(cfg, api, store, bot_id, dry_run):
         pending, now = state["pending"], time.time()
         if pending and state["quiet_until"] <= now:
             for message_id in oldest_first(pending):
-                if pending[message_id]["channel"] not in cfg.channels:
+                if not allowed(cfg, pending[message_id]):
                     del pending[message_id]
                 elif pending[message_id]["wakes"] >= MAX_WAKES:
                     given_up.append((message_id, pending.pop(message_id)))
                 else:
                     pending[message_id]["wakes"] += 1
+                    pending[message_id]["typing_until"] = now + TYPING_FOR
             if pending:
                 state["quiet_until"] = now + STARTUP_QUIET
                 ids = oldest_first(pending)
@@ -466,7 +700,9 @@ def readable(cfg, bot_id, message):
         text = re.sub(rf"<@!?{user['id']}>", lambda _, n=name: "@" + n, text)
     result["content"] = text
     if message.get("attachments"):
-        result["attachments"] = [a["filename"] for a in message["attachments"]]
+        result["attachments"] = [
+            {"filename": a["filename"], "type": a.get("content_type"), "bytes": a.get("size")}
+            for a in message["attachments"]]
     return result
 
 
@@ -477,10 +713,12 @@ def take(cfg, api, store, bot_id):
             ids = oldest_first(state["pending"])
             if not ids:
                 return None
-            message_id, channel = ids[0], state["pending"][ids[0]]["channel"]
-            if channel not in cfg.channels:
+            message_id, item = ids[0], state["pending"][ids[0]]
+            if not allowed(cfg, item):
                 del state["pending"][message_id]
                 continue
+            channel = item["channel"]
+            item["typing_until"] = time.time() + TYPING_FOR
             state["quiet_until"] = time.time() + WORK_QUIET
         # "before" is exclusive, so +1 makes the wanted message the first result.
         recent = api.messages(channel, before=str(int(message_id) + 1), limit=cfg.context + 1)
@@ -494,6 +732,17 @@ def take(cfg, api, store, bot_id):
     if message.get("referenced_message"):
         result["in_reply_to"] = readable(cfg, bot_id, message["referenced_message"])
     result["earlier_messages"] = [readable(cfg, bot_id, m) for m in reversed(recent[1:])]
+    result["in_thread"] = item.get("parent", channel) != channel
+    # A worker before this one may have sent something and then stopped.
+    said = [m for m in api.messages(channel, after=message_id, limit=100)
+            if m["author"]["id"] == bot_id and (
+                m["id"] in item.get("said", [])
+                or (m.get("message_reference") or {}).get("message_id") == message_id)]
+    result["already_said"] = [m["content"] for m in reversed(said)]
+    if cfg.notes == "on":
+        result["notes"] = read_notes(cfg)["places"].get(notes_place(item), [])
+    result["share_memory"] = cfg.share_memory == "on"
+    result["outbox"] = str(cfg.dir / "outbox")
     result["more_waiting"] = len(ids) - 1
     return result
 
@@ -502,6 +751,7 @@ def cmd_next(args):
     cfg = Config()
     api, store = Discord(cfg), Store(cfg.dir)
     bot_id = api.me()
+    tidy(cfg.dir / "outbox")
     deadline = time.monotonic() + args.wait
     while True:
         # Keep the hook from waking a second worker while this one is here.
@@ -545,64 +795,333 @@ def split(text):
     return [p for p in parts + [text] if p]
 
 
-def send_part(api, channel, message_id, index, text):
+def check_outgoing(cfg, text):
+    if (cfg.token and cfg.token in text) or "hsurr:" in text or re.search(TOKEN_SHAPE, text):
+        raise ConfigError("the reply contains something shaped like a token; not sent")
+
+
+def read_text(args):
+    if args.file:
+        return Path(args.file).read_text(encoding="utf-8")
+    return sys.stdin.buffer.read().decode("utf-8")
+
+
+def tidy(directory):
+    """Make a working folder, and drop files left in it for more than a day."""
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for path in list(directory.rglob("*")):
+        if time.time() - path.lstat().st_mtime > 86400:
+            with contextlib.suppress(OSError):  # a folder that still holds files stays
+                path.rmdir() if path.is_dir() and not path.is_symlink() else path.unlink()
+
+
+def load_uploads(cfg, paths):
+    """Read files to send. Only files put in the outbox folder can leave the VM."""
+    outbox = (cfg.dir / "outbox").resolve()
+    if len(paths) > 10:
+        raise ConfigError("Discord takes at most 10 files in one message")
+    files = []
+    for path in paths:
+        path = Path(path).expanduser().resolve()
+        if not path.is_relative_to(outbox):
+            raise ConfigError(f"only files in {outbox} can be sent")
+        if not path.is_file():
+            raise ConfigError(f"{path.name} is not a file in the outbox folder")
+        if path.stat().st_size > FILE_LIMIT:
+            raise ConfigError(f"{path.name} is over Discord's 20 MiB limit")
+        data = path.read_bytes()
+        if b"hsurr:" in data or (cfg.token and cfg.token.encode() in data):
+            raise ConfigError(f"{path.name} contains a token; not sent")
+        files.append((re.sub(r'[\x00-\x1f"\\]', "_", path.name), data))
+    if sum(len(data) for _, data in files) > UPLOAD_LIMIT:
+        raise ConfigError("the files are over 24 MiB together; send fewer")
+    return files
+
+
+def send_part(api, channel, message_id, index, text, files=(), first=None):
+    """`index` makes the nonce. The first message sent is shown as a reply."""
     body = {
         "content": text,
         "allowed_mentions": {"parse": [], "replied_user": False},
         "nonce": f"{message_id}-{index}"[:25],
         "enforce_nonce": True,
     }
-    if index == 0:
+    if index == 0 if first is None else first:
         body["message_reference"] = {"message_id": message_id, "fail_if_not_exists": False}
-    api.call("POST", f"/channels/{channel}/messages", body=body, patience=60)
+    if files:
+        body["attachments"] = [{"id": i, "filename": name} for i, (name, _) in enumerate(files)]
+    return api.call("POST", f"/channels/{channel}/messages", body=body, patience=60, files=files)
+
+
+def cmd_say(args):
+    cfg = Config()
+    text = read_text(args).strip()
+    if not text or units(text) > MAX_UNITS:
+        raise ConfigError("the text must have 1 to 2000 characters")
+    check_outgoing(cfg, text)
+    api, store = Discord(cfg), Store(cfg.dir)
+    with store.lock("send.lock"):
+        item = store.read()["pending"].get(args.message_id)
+        if not item:
+            print(json.dumps({"status": "already_handled"}))
+            return
+        if not allowed(cfg, item):
+            raise ConfigError("that channel is no longer allowed")
+        if "parts" in item:
+            raise ConfigError("the answer is already being sent; run reply again to finish it")
+        count = len(item.get("said", []))
+        if count >= MAX_SAY:
+            raise ConfigError(f"{MAX_SAY} lines were already sent; finish with reply")
+        message = send_part(api, item["channel"], args.message_id, f"s{count}", text,
+                            first=count == 0)
+        with store.edit() as state:
+            state["pending"][args.message_id].setdefault("said", []).append(message["id"])
+            state["pending"][args.message_id]["typing_until"] = time.time() + TYPING_FOR
+            state["quiet_until"] = time.time() + WORK_QUIET
+            remember(state, "mine", message["id"], item["channel"])
+    api.typing(item["channel"])  # still working on it
+    print(json.dumps({"status": "sent", "message_id": message["id"],
+                      "left": MAX_SAY - count - 1}))
 
 
 def cmd_reply(args):
-    if args.file:
-        text = Path(args.file).read_text(encoding="utf-8")
-    else:
-        text = sys.stdin.buffer.read().decode("utf-8")
-    parts = split(text)
+    cfg = Config()
+    tidy(cfg.dir / "outbox")
+    text = "" if args.attach and not args.file else read_text(args)
+    parts = split(text) or ([""] if args.attach else [])
     if not parts:
         raise ConfigError("the reply is empty")
-    cfg = Config()
-    if (cfg.token and cfg.token in text) or "hsurr:" in text or re.search(TOKEN_SHAPE, text):
-        raise ConfigError("the reply contains something shaped like a token; not sent")
+    check_outgoing(cfg, text)
+    load_uploads(cfg, args.attach)
     api, store = Discord(cfg), Store(cfg.dir)
+    sent_ids = []
     with store.lock("send.lock"):
         with store.edit() as state:
             item = state["pending"].get(args.message_id)
             if not item:
                 print(json.dumps({"status": "already_handled"}))
                 return
-            if item["channel"] not in cfg.channels:
+            if not allowed(cfg, item):
                 raise ConfigError("that channel is no longer allowed")
             # An earlier try may have stopped halfway: finish that text, not this one.
-            resuming = "parts" in item
-            parts = item.setdefault("parts", parts)
-            sent = item.setdefault("sent", 0)
-            channel = item["channel"]
+            # If Discord refused it, nothing is half done and the rest can change.
+            resuming, refused = "parts" in item, item.pop("refused", False)
+            if not resuming or (refused and not item["sent"]):
+                item["parts"], item["files"], item["sent"] = parts, args.attach, 0
+            elif refused:
+                item["files"] = args.attach
+            parts, paths, sent = item["parts"], item.get("files", []), item.get("sent", 0)
+            channel, said = item["channel"], item.get("said", [])
             state["quiet_until"] = time.time() + WORK_QUIET
+
+        def record(message, count):
+            sent_ids.append(message["id"])
+            with store.edit() as state:
+                state["pending"][args.message_id]["sent"] = count
+                remember(state, "mine", message["id"], channel)
+
+        files = load_uploads(cfg, paths)
+        last = len(parts) - 1
         if resuming and sent < len(parts):
             # The last part may have arrived without being recorded.
             bot_id = api.me()
             for message in api.messages(channel, after=args.message_id, limit=100):
-                if message["author"]["id"] == bot_id and message["content"].strip() == parts[sent]:
+                if (message["author"]["id"] == bot_id and message["id"] not in said
+                        and message["content"].strip() == parts[sent]
+                        and len(message.get("attachments", [])) == (
+                            len(files) if sent == last else 0)):
                     sent += 1
+                    record(message, sent)
                     break
         for index in range(sent, len(parts)):
-            send_part(api, channel, args.message_id, index, parts[index])
-            with store.edit() as state:
-                state["pending"][args.message_id]["sent"] = index + 1
+            try:
+                message = send_part(api, channel, args.message_id, index, parts[index],
+                                    files if index == last else (), index == 0 and not said)
+            except ConfigError:
+                with store.edit() as state:
+                    state["pending"][args.message_id]["refused"] = True
+                raise
+            record(message, index + 1)
         finish(store, args.message_id)
-    print(json.dumps({"status": "sent", "parts": len(parts)}))
+    print(json.dumps({"status": "sent", "parts": len(parts), "message_ids": sent_ids}))
+
+
+def where(store, message_id, *keys):
+    """The channel of a message the worker may act on."""
+    state = store.read()
+    for key in keys:
+        if message_id in state[key]:
+            found = state[key][message_id]
+            return found["channel"] if isinstance(found, dict) else found
+    raise ConfigError("that message is not one this command can act on")
+
+
+def cmd_download(args):
+    cfg = Config()
+    api, store = Discord(cfg), Store(cfg.dir)
+    channel = where(store, args.message_id, "pending", "handled")
+    target = args.source or args.message_id
+    if not (target.isascii() and target.isdigit()):
+        raise ConfigError("--from takes a message ID")
+    message = api.call("GET", f"/channels/{channel}/messages/{target}")
+    if message["author"]["id"] not in (*cfg.users, api.me()):
+        raise ConfigError("that message is from someone not on the allowlist")
+    inbox = cfg.dir / "inbox"
+    tidy(inbox)
+    folder, results = inbox / target, []
+    folder.mkdir(exist_ok=True, mode=0o700)
+    for number, attachment in enumerate(message.get("attachments", []), 1):
+        result = {"filename": attachment["filename"], "type": attachment.get("content_type")}
+        try:
+            data, attempts, error = api.fetch_attachment(attachment)
+        except ConfigError as refused:
+            data, attempts, error = b"", [], str(refused)
+        result["bytes"], result["expected_bytes"] = len(data), attachment.get("size")
+        result["complete"] = not error and len(data) == attachment.get("size", len(data))
+        result["attempt_count"] = len(attempts)
+        result["attempts"] = attempts[:6] + attempts[6:][-3:]
+        if error:
+            result["error"] = error
+        else:
+            name = re.sub(r"[^\w.-]", "_", attachment["filename"])[-80:]
+            path = folder / f"{number}-{name}"
+            path.write_bytes(data)
+            path.chmod(0o600)
+            result["path"] = str(path)
+        results.append(result)
+    show({"status": "downloaded", "files": results})
+
+
+def cmd_react(args):
+    cfg = Config()
+    channel = where(Store(cfg.dir), args.message_id, "pending", "handled")
+    custom = re.fullmatch(r"<a?:(\w+:\d+)>", args.emoji)
+    emoji = urllib.parse.quote(custom.group(1) if custom else args.emoji, safe="")
+    Discord(cfg).call(
+        "PUT", f"/channels/{channel}/messages/{args.message_id}/reactions/{emoji}/@me")
+    print(json.dumps({"status": "reacted"}))
+
+
+def cmd_edit(args):
+    cfg = Config()
+    channel = where(Store(cfg.dir), args.message_id, "mine")
+    text = read_text(args).strip()
+    if not text or units(text) > MAX_UNITS:
+        raise ConfigError("an edited message must have 1 to 2000 characters")
+    check_outgoing(cfg, text)
+    Discord(cfg).call("PATCH", f"/channels/{channel}/messages/{args.message_id}",
+                      body={"content": text, "allowed_mentions": {"parse": []}})
+    print(json.dumps({"status": "edited"}))
+
+
+def cmd_delete(args):
+    cfg = Config()
+    store = Store(cfg.dir)
+    channel = where(store, args.message_id, "mine")
+    Discord(cfg).call("DELETE", f"/channels/{channel}/messages/{args.message_id}")
+    with store.edit() as state:
+        state["mine"].pop(args.message_id, None)
+    print(json.dumps({"status": "deleted"}))
 
 
 def finish(store, message_id):
     with store.edit() as state:
         found = state["pending"].pop(message_id, None)
+        if found:
+            remember(state, "handled", message_id,
+                     {"channel": found["channel"], "notes": notes_place(found)})
         state["quiet_until"] = time.time() + AFTER_REPLY_QUIET
     return found
+
+
+def read_notes(cfg):
+    path = cfg.dir / "notes.json"
+    if not path.exists():
+        return {"last_id": 0, "places": {}}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise ConfigError(f"{path} is damaged; move it away to start fresh") from None
+
+
+@contextlib.contextmanager
+def edit_notes(cfg, store):
+    with store.lock("notes.lock"):
+        notes = read_notes(cfg)
+        yield notes
+        write_private(cfg.dir / "notes.json", json.dumps(notes, ensure_ascii=False))
+
+
+def place_of(store, message_id):
+    """Where the notes for a message belong. The worker cannot choose another place."""
+    state = store.read()
+    item = state["pending"].get(message_id) or state["handled"].get(message_id)
+    if not isinstance(item, dict):
+        raise ConfigError("that message is not one this command can act on")
+    return notes_place(item)
+
+
+def drop_note(notes, place, note_id):
+    kept = [n for n in notes["places"].get(place, []) if n["id"] != note_id]
+    found = len(kept) < len(notes["places"].get(place, []))
+    if kept:
+        notes["places"][place] = kept
+    else:
+        notes["places"].pop(place, None)
+    return found
+
+
+def cmd_remember(args):
+    cfg = Config()
+    if cfg.notes == "off":
+        raise ConfigError("the owner has turned notes off")
+    text = " ".join(read_text(args).split())
+    if not 1 <= len(text) <= NOTE_LENGTH:
+        raise ConfigError(f"a note must have 1 to {NOTE_LENGTH} characters")
+    check_outgoing(cfg, text)
+    store = Store(cfg.dir)
+    place = place_of(store, args.message_id)
+    with edit_notes(cfg, store) as notes:
+        here = notes["places"].setdefault(place, [])
+        if len(here) >= NOTES_PER_CHANNEL:
+            raise ConfigError(f"there are already {NOTES_PER_CHANNEL} notes here; "
+                              "forget one that matters less first")
+        notes["last_id"] += 1
+        here.append({"id": notes["last_id"], "date": time.strftime("%Y-%m-%d"), "text": text})
+        note_id = notes["last_id"]
+    print(json.dumps({"status": "remembered", "note_id": note_id}))
+
+
+def cmd_forget(args):
+    cfg = Config()
+    store = Store(cfg.dir)
+    place = place_of(store, args.message_id)
+    with edit_notes(cfg, store) as notes:
+        found = drop_note(notes, place, args.note_id)
+    print(json.dumps({"status": "forgotten" if found else "not_found"}))
+
+
+def cmd_notes(args):
+    cfg = Config(setup=True)
+    if args.delete or args.clear:
+        with edit_notes(cfg, Store(cfg.dir)) as notes:
+            before = sum(map(len, notes["places"].values()))
+            if args.clear:
+                notes["places"] = {}
+            for note_id in args.delete or []:
+                for place in list(notes["places"]):
+                    drop_note(notes, place, note_id)
+            left = sum(map(len, notes["places"].values()))
+        show({"status": "deleted", "deleted": before - left, "left": left})
+        return
+    places, api = [], None
+    for place, notes in read_notes(cfg)["places"].items():
+        name = None
+        with contextlib.suppress(ConfigError, TemporaryError):  # the name is a nicety
+            api = api or Discord(cfg)
+            name = api.call("GET", f"/channels/{place}").get("name")
+        places.append({"channel": name, "channel_id": place, "notes": notes})
+    show({"notes": cfg.notes, "channels": places})
 
 
 def cmd_skip(args):
@@ -629,6 +1148,14 @@ def owner_of(application):
     return {"id": team["owner_user_id"], "name": None}
 
 
+def missing_permissions(guild):
+    """Permissions the bot lacks in a server (channel settings can still differ)."""
+    held = int(guild["permissions"])
+    if held & ADMINISTRATOR:
+        return []
+    return [name for name, bit in PERMISSIONS.items() if not held & bit]
+
+
 def cmd_discover(_args):
     api = Discord(Config(setup=True))
     try:
@@ -644,16 +1171,19 @@ def cmd_discover(_args):
     servers = []
     for guild in api.call("GET", "/users/@me/guilds"):
         channels = api.call("GET", f"/guilds/{guild['id']}/channels")
-        servers.append({"name": guild["name"], "text_channels": [
-            {"id": c["id"], "name": c["name"]}
-            for c in sorted(channels, key=lambda c: c.get("position", 0)) if c["type"] == 0]})
+        servers.append({
+            "name": guild["name"],
+            "missing_permissions": missing_permissions(guild),
+            "text_channels": [
+                {"id": c["id"], "name": c["name"]}
+                for c in sorted(channels, key=lambda c: c.get("position", 0)) if c["type"] == 0]})
     show({
         "bot": application["name"],
         "owner": owner_of(application),
         "message_content_intent": bool(application.get("flags", 0) & MESSAGE_CONTENT),
         "invite_link": "https://discord.com/oauth2/authorize?" + urllib.parse.urlencode({
             "client_id": application["id"], "scope": "bot",
-            "permissions": INVITE_PERMISSIONS}),
+            "permissions": sum(PERMISSIONS.values())}),
         "servers": servers,
     })
 
@@ -688,12 +1218,18 @@ def cmd_configure(args):
     for channel in channels:
         api.messages(channel, limit=1)
     flags = application.get("flags", 0)
-    if args.message_content and not flags & MESSAGE_CONTENT:
-        api.call("PATCH", "/applications/@me", body={"flags": flags | 1 << 19})
-    changes = {"ALLOWED_CHANNEL_IDS": ",".join(dict.fromkeys(channels)),
-               "ALLOWED_USER_IDS": ",".join(users)}
+    if args.message_content == "off" and flags & 1 << 18:
+        raise ConfigError("turn the Message Content Intent off in Discord's Developer Portal; "
+                          "for a verified bot it cannot be done from here")
+    if args.message_content and (args.message_content == "on") != bool(flags & MESSAGE_CONTENT):
+        api.call("PATCH", "/applications/@me", body={"flags": flags ^ 1 << 19})
+    changes = {"NOTES": args.notes} if args.notes else {}
+    changes |= {"ALLOWED_CHANNEL_IDS": ",".join(dict.fromkeys(channels)),
+                "ALLOWED_USER_IDS": ",".join(users)}
     if args.trigger:
         changes["TRIGGER"] = args.trigger
+    if args.share_memory:
+        changes["SHARE_MEMORY"] = args.share_memory
     save_settings(changes)
     show({"status": "saved", "channels": len(set(channels)), "people": len(users)})
 
@@ -726,6 +1262,26 @@ def cmd_check(args):
             api.call("POST", f"/channels/{channel}/messages",
                      body={"content": "接続テストです。", "allowed_mentions": {"parse": []}})
             print(f"channel {channel}: test message sent")
+    for guild in api.call("GET", "/users/@me/guilds"):
+        missing = missing_permissions(guild)
+        print(f"server {guild['name']}: " + (
+            "WARNING, missing permissions: " + ", ".join(missing) + ". Open the invite_link "
+            "from the discover command again to add them" if missing else "permissions ok"))
+    try:
+        print(f"threads: ok, {len(api.threads(cfg.channels))} active")
+    except (ConfigError, TemporaryError) as error:
+        print(f"threads: WARNING, {error}")
+    try:
+        # A small public picture, only to see that downloads get through.
+        host = api.base if api.base != API else "https://cdn.discordapp.com"
+        api.fetch_part(host + "/embed/avatars/0.png")
+        print("file downloads: reachable")
+    except (ConfigError, TemporaryError) as error:
+        print(f"file downloads: WARNING, {error}")
+    intent = api.call("GET", "/applications/@me").get("flags", 0) & MESSAGE_CONTENT
+    print("message content intent: " + ("on" if intent else "off"))
+    print("share memory: " + (cfg.share_memory or "not chosen yet, so off"))
+    print(f"notes: {cfg.notes}")
     print(f"trigger: {cfg.trigger}, allowed users: {len(cfg.users)}")
 
 
@@ -754,8 +1310,12 @@ def main():
     configure.add_argument("--user", action="append", metavar="ID",
                            help="an allowed person besides the owner; repeat (replaces the list)")
     configure.add_argument("--trigger", choices=("mention", "all"))
-    configure.add_argument("--message-content", action="store_true",
-                           help="turn on the bot's Message Content Intent")
+    configure.add_argument("--message-content", choices=("on", "off"),
+                           help="the bot's Message Content Intent")
+    configure.add_argument("--share-memory", choices=("on", "off"),
+                           help="whether Muse may use a little of its memory in answers")
+    configure.add_argument("--notes", choices=("on", "off"),
+                           help="whether Muse keeps notes about the talk in each channel")
     add("import-token", cmd_import_token).add_argument("file")
     add("check", cmd_check).add_argument("--send", action="store_true")
     add("poll", cmd_poll).add_argument("--dry-run", action="store_true")
@@ -763,6 +1323,31 @@ def main():
     reply = add("reply", cmd_reply)
     reply.add_argument("message_id")
     reply.add_argument("--file")
+    reply.add_argument("--attach", action="append", default=[], metavar="PATH",
+                       help="a file in the outbox folder; repeat for more")
+    say = add("say", cmd_say)
+    say.add_argument("message_id")
+    say.add_argument("--file")
+    download = add("download", cmd_download)
+    download.add_argument("message_id")
+    download.add_argument("--from", dest="source", metavar="ID",
+                          help="take the files of this other message in the same place")
+    react = add("react", cmd_react)
+    react.add_argument("message_id")
+    react.add_argument("emoji")
+    edit = add("edit", cmd_edit)
+    edit.add_argument("message_id")
+    edit.add_argument("--file")
+    add("delete", cmd_delete).add_argument("message_id")
+    keep = add("remember", cmd_remember)
+    keep.add_argument("message_id")
+    keep.add_argument("--file")
+    forget = add("forget", cmd_forget)
+    forget.add_argument("message_id")
+    forget.add_argument("note_id", type=int)
+    notes = add("notes", cmd_notes).add_mutually_exclusive_group()
+    notes.add_argument("--delete", type=int, action="append", metavar="NOTE")
+    notes.add_argument("--clear", action="store_true")
     add("skip", cmd_skip).add_argument("message_id")
     add("status", cmd_status)
     args = parser.parse_args()
